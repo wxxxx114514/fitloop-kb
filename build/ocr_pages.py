@@ -5,7 +5,9 @@ sys.stdout.reconfigure(encoding="utf-8")
 import pymupdf
 from rapidocr_onnxruntime import RapidOCR
 
-PDF = r"D:\project\2022年中国居民膳食指南 (中国营养学会).pdf"
+# 语料不随仓库分发，用环境变量指路径；默认放在工作区的 docs/pdf 下
+PDF = os.environ.get("FITLOOP_KB_PDF",
+                     r"D:\project\docs\pdf\2022年中国居民膳食指南 (中国营养学会).pdf")
 OUT = r"D:\project\fitloop-kb\corpus\raw\cns-book-2022"
 os.makedirs(OUT, exist_ok=True)
 
