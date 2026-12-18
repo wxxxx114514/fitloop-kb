@@ -29,18 +29,18 @@ MIN_SCORE = 3.0          # 低于这个就当作"语料里没有"，先拍的，
 def _facts():
     """结构化事实表：由 build/extract_all.py 离线生成，值都经过原文校验。"""
     con = sqlite3.connect(DB)
-    rows = con.execute("SELECT chunk_id, page, subject, value, unit, alias, "
+    rows = con.execute("SELECT chunk_id, page, subject, value, unit, alias, metric, "
                        "COALESCE(scope,'day'), per_day FROM facts").fetchall()
     con.close()
     out = []
-    for cid, page, subj, val, unit, alias, scope, per_day in rows:
+    for cid, page, subj, val, unit, alias, metric, scope, per_day in rows:
         try:
             al = json.loads(alias) if alias else []
         except Exception:
             al = []
         out.append({"chunk_id": cid, "page": page, "subject": subj, "value": val,
                     "unit": unit or "", "names": [subj] + al,
-                    "scope": scope, "per_day": per_day})
+                    "metric": metric, "scope": scope, "per_day": per_day})
     return out
 
 
@@ -48,8 +48,8 @@ def _facts():
 # kb 这条不能靠模型判断，必须是写死的词表 —— 判定不得外借。
 SINGLE_OK = set("盐油水菜奶鱼蛋肉糖酒茶钙铁锌")   # 允许当作名字的单字
 
-MEDICAL = ("疼", "痛", "受伤", "扭", "拉伤", "肿", "麻", "骨", "头晕", "发烧",
-           "骨折", "手术", "药", "怀孕", "糖尿病", "高血压")
+MEDICAL = ("疼", "痛", "受伤", "扭", "拉伤", "肿", "发麻", "麻木", "骨裂", "头晕", "发烧",
+           "骨折", "手术", "用药", "吃药", "服药", "药物", "怀孕", "糖尿病", "高血压")
 
 _VEC = None
 
@@ -93,7 +93,7 @@ def facts_match(query, limit=3):
                    key=len, default=None)
         if not name:
             continue
-        key = (f["subject"], f["value"], f["unit"])
+        key = (f["subject"], f["value"], f["unit"], f["scope"], f["metric"])
         if key in seen:
             continue
         # 关键：还要看「问的是不是这个指标」——否则「身体活动」会把所有运动题都吃掉
@@ -104,10 +104,20 @@ def facts_match(query, limit=3):
         want_day = any(w in q for w in ("一天", "每天", "每日", "一天吃"))
         sc = f.get("scope") or "day"
         scope_bonus = 6 if ((want_week and sc == "week") or (want_day and sc == "day")) else 0
-        if metric and m_hit == 0:
-            score = len(name)                      # 指标完全对不上，只作低分候选
-        else:
-            score = 10 + len(name) + m_hit * 4 + scope_bonus
+        # “几次”与“几克”可以指同一个主体。先对齐量纲，再看时间范围和别名。
+        dimension = 0
+        for words, units in (
+            (("几次", "多少次", "频率"), ("次",)),
+            (("多久", "分钟", "时长"), ("分钟", "min", "小时")),
+            (("步数", "多少步"), ("步",)),
+            (("几克", "多少克"), ("克", "g")),
+        ):
+            if any(word in q for word in words):
+                if not any(u in f["unit"] + f["value"] for u in units):
+                    continue
+                dimension = 12
+                break
+        score = 10 + len(name) + min(3, m_hit) * 2 + scope_bonus + dimension
         seen.add(key)
         scored.append((score, f))
     scored.sort(key=lambda x: -x[0])
@@ -159,13 +169,14 @@ def _idx():
     return _rows, _bm25
 
 
-def search(query, k=5, verify_on=True):
+def search(query, k=5, verify_on=True, *, lightweight=False):
     """三层检索的唯一实现：别名 → 改写 → BM25+重排。工具和评测都走这里。"""
     if any(k in (query or "") for k in MEDICAL):
-        return {"results": [],
+        return {"results": [], "status": "blocked",
                 "note": "涉及身体不适或用药，知识库不作答，请调用方引导就医"}
 
-    rows, bm = _idx()
+    if lightweight:
+        verify_on = False
     q = expand(query)                      # 口语 → 指南用词
 
     def show(h):
@@ -179,7 +190,7 @@ def search(query, k=5, verify_on=True):
         elif h.get("scope") == "month":
             per = h.get("per_day")
             extra = f"（约 {per}/天）" if per else "（每月）"
-        return f"{h['subject']}：{txt}{extra}"
+        return f"{h['subject']}（{h['metric']}）：{txt}{extra}"
 
     def as_results(hs, via):
         return {"results": [{"chunk_id": h["chunk_id"], "source": "cns-book-2022",
@@ -199,7 +210,7 @@ def search(query, k=5, verify_on=True):
     # 第二层：把口语翻成书中用词再试一次（单次无状态调用）
     try:
         from kb.rewrite import terms as _rewrite
-        for t in _rewrite(query)[:3]:
+        for t in ([] if lightweight else _rewrite(query)[:3]):
             hs = facts_match(t, limit=k)
             if hs:
                 if verify_on:
@@ -211,11 +222,14 @@ def search(query, k=5, verify_on=True):
         pass
 
     # 第三层：BM25 + 向量 双路召回，RRF 融合后再重排
+    rows, bm = _idx()
     bm_scores = bm.score(q)
+    if lightweight:
+        bm_scores = [(s, i) for s, i in bm_scores if s >= MIN_SCORE]
     bm_hits = [i for _, i in bm_scores[:30]]
     order = list(bm_hits)
     used_vec = False
-    vec = _vectors()
+    vec = None if lightweight else _vectors()
     if vec:
         try:
             import numpy as np
@@ -238,9 +252,10 @@ def search(query, k=5, verify_on=True):
             used_vec = bool(near)
         except Exception:
             order = bm_hits
-    cand = [(1.0, i) for i in order[:30]]
+    bm_values = {i: s for s, i in bm_scores}
+    cand = [(bm_values.get(i, 0.0), i) for i in order[:30]]
 
-    rr = _reranker()
+    rr = None if lightweight else _reranker()
     if rr and cand:
         scores = rr.scores(q, [rows[i]["text"] for _, i in cand])
         order = sorted(range(len(cand)), key=lambda j: -scores[j])
@@ -260,9 +275,9 @@ def search(query, k=5, verify_on=True):
 
 
 @mcp.tool()
-def search_guideline(query: str, k: int = 5) -> dict:
+def search_guideline(query: str, k: int = 5, lightweight: bool = False) -> dict:
     """按自然语言查指南原文。返回带 source/page 的片段；没有就返回空。"""
-    return search(query, k)
+    return search(query, k, lightweight=lightweight)
 
 
 @mcp.tool()
